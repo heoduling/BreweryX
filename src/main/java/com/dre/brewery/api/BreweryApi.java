@@ -20,6 +20,7 @@
 
 package com.dre.brewery.api;
 
+import com.dre.brewery.recipe.NativeRecipeIndex;
 import com.dre.brewery.BCauldron;
 import com.dre.brewery.BPlayer;
 import com.dre.brewery.Barrel;
@@ -385,6 +386,7 @@ public class BreweryApi {
         }
         BRecipe.getAddedRecipes().add(recipe);
         recipe.updateAcceptedLists();
+        NativeRecipeIndex.INSTANCE.refreshIfReady();
     }
 
     /**
@@ -404,6 +406,7 @@ public class BreweryApi {
                     // We removed one of the Config Recipes
                     BRecipe.numConfigRecipes--;
                 }
+                NativeRecipeIndex.INSTANCE.refreshIfReady();
                 return remove;
             }
         }
@@ -452,6 +455,7 @@ public class BreweryApi {
         }
         BCauldronRecipe.getAddedRecipes().add(recipe);
         recipe.updateAcceptedLists();
+        NativeRecipeIndex.INSTANCE.refreshIfReady();
     }
 
     /**
@@ -472,6 +476,7 @@ public class BreweryApi {
                     // We removed one of the Config Recipes
                     BCauldronRecipe.numConfigRecipes--;
                 }
+                NativeRecipeIndex.INSTANCE.refreshIfReady();
                 return remove;
             }
         }

@@ -161,9 +161,14 @@ public abstract class RecipeItem implements Cloneable, DebuggableItem {
     @Nullable
     @Contract("_, true -> !null")
     public static RecipeItem getMatchingRecipeItem(ItemStack item, boolean acceptAll) {
+        return match(item, acceptAll, BCauldronRecipe.acceptedCustom, BCauldronRecipe.acceptedSimple);
+    }
+
+    static @Nullable RecipeItem match(ItemStack item, boolean acceptAll, List<RecipeItem> custom,
+                                      java.util.Set<Material> simple) {
         RecipeItem rItem = null;
         boolean multiMatch = false;
-        for (RecipeItem ri : BCauldronRecipe.acceptedCustom) {
+        for (RecipeItem ri : custom) {
             // If we already have a multi match, only check if there is a PluginItem that matches more strictly
             if (!multiMatch || (ri instanceof PluginItem)) {
                 if (ri.matches(item)) {
@@ -183,7 +188,7 @@ public abstract class RecipeItem implements Cloneable, DebuggableItem {
             // We have multiple Custom Items matching, so just store all item info
             return new CustomItem(item);
         }
-        if (rItem == null && (acceptAll || BCauldronRecipe.acceptedSimple.contains(item.getType()))) {
+        if (rItem == null && (acceptAll || simple.contains(item.getType()))) {
             // No Custom item found
             if (VERSION.isOrLater(MinecraftVersion.V1_13)) {
                 return new SimpleItem(item.getType());

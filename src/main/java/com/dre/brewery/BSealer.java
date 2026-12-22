@@ -61,7 +61,7 @@ public class BSealer implements InventoryHolder {
     private final Inventory inventory;
     private final Player player;
     private final short[] slotTime = new short[9];
-    private ItemStack[] contents = null;
+    private boolean refreshSlots = true;
     private MyScheduledTask task;
 
     public BSealer(Player player) {
@@ -86,9 +86,9 @@ public class BSealer implements InventoryHolder {
 
 
     public void clickInv() {
-        contents = null;
+        refreshSlots = true;
         if (task == null) {
-            task = BreweryPlugin.getScheduler().runTaskTimer(BreweryPlugin.getInstance(), this::itemChecking, 1, 1);
+            task = BreweryPlugin.getScheduler().runTaskTimer(player, this::itemChecking, 1L, 1L);
         }
     }
 
@@ -97,19 +97,20 @@ public class BSealer implements InventoryHolder {
             task.cancel();
             task = null;
         }
-        contents = inventory.getContents();
-        for (ItemStack item : contents) {
+        for (ItemStack item : inventory.getContents()) {
             if (item != null && item.getType() != Material.AIR) {
                 player.getWorld().dropItemNaturally(player.getLocation(), item);
             }
         }
-        contents = null;
         inventory.clear();
     }
 
     private void itemChecking() {
-        if (contents == null) {
-            contents = inventory.getContents();
+        MyScheduledTask activeTask = task;
+        if (activeTask == null) return;
+        if (refreshSlots) {
+            refreshSlots = false;
+            ItemStack[] contents = inventory.getContents();
             for (int i = 0; i < slotTime.length; i++) {
                 if (contents[i] == null || contents[i].getType() != Material.POTION) {
                     slotTime[i] = -1;
@@ -122,9 +123,19 @@ public class BSealer implements InventoryHolder {
         for (int i = 0; i < slotTime.length; i++) {
             if (slotTime[i] > 20) {
                 slotTime[i] = -1;
-                Brew brew = Brew.get(contents[i]);
+                ItemStack item = inventory.getItem(i);
+                if (item == null) continue;
+                Brew brew = Brew.get(item);
                 if (brew != null && !brew.isStripped()) {
-                    brew.seal(contents[i], player);
+                    // A SEAL listener can close the window or replace the bottle before seal returns.
+                    ItemStack before = item.clone();
+                    ItemStack result = before.clone();
+                    if (brew.isPersistent()) brew = brew.clone();
+                    brew.seal(result, player);
+                    if (task != activeTask) return;
+                    if (!before.equals(inventory.getItem(i))) continue;
+                    if (brew.isPersonal() && before.equals(result)) continue;
+                    inventory.setItem(i, result);
                     if (playerValid && BreweryPlugin.getMCVersion().isOrLater(MinecraftVersion.V1_9)) {
                         player.playSound(player.getLocation(), Sound.ITEM_BOTTLE_FILL_DRAGONBREATH, 1, 1.5f + (float) (Math.random() * 0.2));
                     }

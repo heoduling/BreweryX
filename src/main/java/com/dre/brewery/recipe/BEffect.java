@@ -38,6 +38,7 @@ public class BEffect implements Cloneable {
     private short minduration;
     private short maxduration;
     private boolean hidden = false;
+    private boolean explicitSaturationDuration;
 
 
     public BEffect(PotionEffectType type, short minlvl, short maxlvl, short minduration, short maxduration, boolean hidden) {
@@ -72,12 +73,14 @@ public class BEffect implements Cloneable {
 
         if (effectSplit.length == 3) {
             String[] range = effectSplit[1].split("-");
-            if (type.isInstant()) {
-                setLvl(range);
-            } else {
-                setLvl(range);
-                range = effectSplit[2].split("-");
-                setDuration(range);
+            setLvl(range);
+            explicitSaturationDuration = PotionEffectType.SATURATION.equals(type);
+            if (!type.isInstant() || explicitSaturationDuration) {
+                String[] durationRange = effectSplit[2].split("-");
+                setDuration(durationRange);
+                if (explicitSaturationDuration && durationRange.length == 1) {
+                    minduration = maxduration;
+                }
             }
         } else if (effectSplit.length == 2) {
             String[] range = effectSplit[1].split("-");
@@ -125,6 +128,10 @@ public class BEffect implements Cloneable {
         }
 
         duration *= 20;
+        if (explicitSaturationDuration && duration > 0) {
+            // The effect factory forces instant effect types to one tick.
+            return new PotionEffect(type, duration, lvl - 1, true, true, true);
+        }
         if (BreweryPlugin.getMCVersion().isOrEarlier(MinecraftVersion.V1_14)) {
             @SuppressWarnings("deprecation")
             double modifier = type.getDurationModifier();

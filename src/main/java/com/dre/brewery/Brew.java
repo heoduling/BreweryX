@@ -68,6 +68,7 @@ import java.security.InvalidKeyException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.UUID;
 import java.util.Map;
 import java.util.Objects;
 
@@ -102,6 +103,7 @@ public class Brew implements Cloneable {
     private int lastUpdate; // last update in hours after install time
     private boolean needsSave; // There was a change that has not yet been saved
     private boolean hasGlint; // The Brew has a glint effect
+    private PersonalRecipe.Link personalRecipe;
 
     /**
      * A new Brew with only ingredients
@@ -389,8 +391,8 @@ public class Brew implements Cloneable {
      */
     @Contract(pure = true)
     public int calcAlcohol() {
-        if (quality == 0) {
-            // Give bad potions some alc
+        // Personal brews have no quality grade. Their process does not imply bad-brew alcohol.
+        if (quality == 0 && !isPersonal()) {
             int badAlc = 0;
             if (distillRuns > 1) {
                 badAlc = distillRuns;
@@ -446,6 +448,10 @@ public class Brew implements Cloneable {
 
     public boolean canDistill() {
         if (immutable) return false;
+        if (personalRecipe != null) {
+            var recipe = personalRecipe.find();
+            return recipe != null && distillRuns < recipe.distillRuns();
+        }
         if (currentRecipe != null) {
             return currentRecipe.getDistillruns() > distillRuns;
         } else {
@@ -539,6 +545,15 @@ public class Brew implements Cloneable {
         if (stripped) return;
         ItemMeta origMeta = potion.getItemMeta();
         if (!(origMeta instanceof PotionMeta)) return;
+        if (personalRecipe != null) {
+            var recipe = personalRecipe.find();
+            if (recipe == null || !PersonalRecipe.ready(this, recipe)) return;
+            stripped = true;
+            immutable = true;
+            unlabeled = true;
+            PersonalRecipe.write(this, recipe, potion, (PotionMeta) origMeta, BrewModifyEvent.Type.SEAL, player);
+            return;
+        }
 
         if (quality == 1) {
             quality = 2;
@@ -640,6 +655,14 @@ public class Brew implements Cloneable {
      */
     public void distillSlot(ItemStack slotItem, PotionMeta potionMeta) {
         if (immutable) return;
+        if (personalRecipe != null) {
+            var recipe = personalRecipe.find();
+            if (recipe != null && distillRuns < recipe.distillRuns()) {
+                distillRuns++;
+                if (!PersonalRecipe.write(this, recipe, slotItem, potionMeta, BrewModifyEvent.Type.DISTILL, null)) distillRuns--;
+            }
+            return;
+        }
 
         distillRuns += 1;
         BrewLore lore = new BrewLore(this, potionMeta);
@@ -695,6 +718,7 @@ public class Brew implements Cloneable {
         if (!canDistill()) {
             return -1;
         }
+        if (personalRecipe != null) return BDistiller.DISTILLTIME;
 
         if (currentRecipe != null) {
             return currentRecipe.getDistillTime();
@@ -712,6 +736,15 @@ public class Brew implements Cloneable {
     public void age(ItemStack item, float time, BarrelWoodType woodType) {
         if (immutable) return;
         PotionMeta potionMeta = (PotionMeta) item.getItemMeta();
+        if (personalRecipe != null) {
+            var recipe = personalRecipe.find();
+            if (recipe == null || distillRuns < recipe.distillRuns() || ageTime >= recipe.agingDays()
+                || !(recipe.barrel().equals("ANY") || recipe.barrel().equals(woodType.name())) || time <= 0) return;
+            float previous = ageTime;
+            ageTime = Math.min(ageTime + time, recipe.agingDays());
+            if (!PersonalRecipe.write(this, recipe, item, potionMeta, BrewModifyEvent.Type.AGE, null)) ageTime = previous;
+            return;
+        }
 
         BrewLore lore = new BrewLore(this, potionMeta);
         ageTime += time;
@@ -998,6 +1031,7 @@ public class Brew implements Cloneable {
                 Logging.debugLog("Converting Brew to NBT");
                 brew.setNeedsSave(true);
             }
+            if (meta instanceof PotionMeta potionMeta) brew.personalRecipe = PersonalRecipe.read(potionMeta);
             return brew;
         } catch (IOException e) {
             Logging.errorLog("IO Error while loading Brew", e);
@@ -1038,6 +1072,7 @@ public class Brew implements Cloneable {
      * <p>Should be called after any changes made to the brew
      */
     public void save(ItemMeta meta) {
+        if (personalRecipe != null && meta instanceof PotionMeta potionMeta) personalRecipe.write(potionMeta);
         OutputStream itemSaveStream;
         if (MinecraftVersion.isUseNBT()) {
             itemSaveStream = new NBTSaveStream(meta);
@@ -1058,6 +1093,28 @@ public class Brew implements Cloneable {
         } catch (IOException e) {
             Logging.errorLog("IO Error while saving Brew", e);
         }
+    }
+
+    /** The actual first contributor, never the player currently handling the bottle. */
+    public @Nullable UUID getPersonalBrewerId() {
+        return personalRecipe == null ? null : personalRecipe.operator();
+    }
+
+    public @Nullable UUID getPersonalAuthorId() {
+        return personalRecipe == null ? null : personalRecipe.owner();
+    }
+
+    public boolean isPersonal() {
+        return personalRecipe != null;
+    }
+
+    static @Nullable ItemStack bottlePersonal(PersonalRecipe.Link link, com.dre.brewery.api.PersonalBrewing.Recipe recipe,
+                                             Player player) {
+        var potion = new ItemStack(Material.POTION);
+        var brew = new Brew(new BIngredients());
+        brew.personalRecipe = link;
+        if (!PersonalRecipe.write(brew, recipe, potion, (PotionMeta) potion.getItemMeta(), BrewModifyEvent.Type.FILL, player)) return null;
+        return potion;
     }
 
     /**

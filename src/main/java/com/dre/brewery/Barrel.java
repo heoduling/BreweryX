@@ -29,6 +29,7 @@ import com.dre.brewery.configuration.files.Config;
 import com.dre.brewery.configuration.files.Lang;
 import com.dre.brewery.integration.Hook;
 import com.dre.brewery.integration.barrel.LogBlockBarrel;
+import com.dre.brewery.integration.barrel.LandsBarrel;
 import com.dre.brewery.lore.BrewLore;
 import com.dre.brewery.utility.BoundingBox;
 import com.dre.brewery.utility.Logging;
@@ -46,6 +47,7 @@ import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.entity.HumanEntity;
 import org.bukkit.entity.Player;
+import org.bukkit.event.block.SignChangeEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
@@ -61,6 +63,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * A Multi Block Barrel with Inventory
@@ -72,14 +75,14 @@ public class Barrel extends BarrelBody implements InventoryHolder {
     private static final Map<UUID, List<Barrel>> barrels = new ConcurrentHashMap<>();
     private static final Config config = ConfigManager.getConfig(Config.class);
     private static final Lang lang = ConfigManager.getConfig(Lang.class);
-    private static Map<UUID, Integer> checkCounters = new ConcurrentHashMap<>(); // Which Barrel was last checked
     /**
      * -- GETTER --
      * Is this a small barrel?
      */
     private final boolean small;
 
-    private boolean checked; // Checked by the random BarrelCheck routine
+    private volatile boolean checked;
+    private final AtomicBoolean removed = new AtomicBoolean();
     private Inventory inventory;
     private float time;
     private final UUID id;
@@ -145,7 +148,7 @@ public class Barrel extends BarrelBody implements InventoryHolder {
         for (UUID worldUuid : barrels.keySet()) {
             List<Barrel> worldBarrels = barrels.get(worldUuid);
             int numBarrels = worldBarrels.size();
-            if (checkCounters.getOrDefault(worldUuid, 0) == 0 && numBarrels > 0) {
+            if (numBarrels > 0) {
                 Barrel random = worldBarrels.get((int) Math.floor(Math.random() * numBarrels));
                 if (random != null) {
                     // You have been selected for a random search
@@ -159,9 +162,9 @@ public class Barrel extends BarrelBody implements InventoryHolder {
                         randomInTheBack.checked = false;
                     }
                 }
-                new BarrelCheck().runTaskTimer(BreweryPlugin.getInstance(), 1, 1);
             }
         }
+        if (!barrels.isEmpty()) new BarrelCheck().runTaskTimer(BreweryPlugin.getInstance(), 1, 1);
     }
 
     public static @NotNull List<Barrel> getBarrels(UUID worldUuid) {
@@ -169,17 +172,14 @@ public class Barrel extends BarrelBody implements InventoryHolder {
         return worldBarrels == null ? List.of() : worldBarrels;
     }
 
+    private boolean canOpenSize(Player player) {
+        return player.hasPermission(isLarge() ? "brewery.openbarrel.big" : "brewery.openbarrel.small");
+    }
+
     public boolean hasPermsOpen(Player player, PlayerInteractEvent event) {
-        if (isLarge()) {
-            if (!player.hasPermission("brewery.openbarrel.big")) {
-                lang.sendEntry(player, "Error_NoBarrelAccess");
-                return false;
-            }
-        } else {
-            if (!player.hasPermission("brewery.openbarrel.small")) {
-                lang.sendEntry(player, "Error_NoBarrelAccess");
-                return false;
-            }
+        if (!canOpenSize(player)) {
+            lang.sendEntry(player, "Error_NoBarrelAccess");
+            return false;
         }
 
         // Call event
@@ -373,52 +373,92 @@ public class Barrel extends BarrelBody implements InventoryHolder {
         worldBarrels.set(index - 1, worldBarrels.set(index, worldBarrels.get(index - 1)));
     }
 
-    /**
-     * creates a new Barrel out of a sign
-     */
-    public static boolean create(Block sign, Player player) {
+    @Nullable
+    private static Barrel newCandidate(Block sign) {
         Block spigot = BarrelBody.getSpigotOfSign(sign);
+        if (get(spigot) != null) return null;
+        Barrel barrel = new Barrel(spigot, (byte) (sign.getY() - spigot.getY()));
+        return barrel.inspectBody(barrel.small).valid() && !overlapsExistingBarrel(barrel) ? barrel : null;
+    }
 
-        // Check for already existing barrel at this location
-        if (Barrel.get(spigot) != null) return false;
-
-        byte signoffset = 0;
-        if (!spigot.equals(sign)) {
-            signoffset = (byte) (sign.getY() - spigot.getY());
+    private boolean canCreate(Player player) {
+        if (!player.hasPermission(isLarge() ? "brewery.createbarrel.big" : "brewery.createbarrel.small")) {
+            lang.sendEntry(player, isLarge() ? "Perms_NoBigBarrelCreate" : "Perms_NoBarrelCreate");
+            return false;
         }
-
-        Barrel barrel = getBySpigot(spigot);
-        if (barrel == null) {
-            barrel = new Barrel(spigot, signoffset);
-            if (barrel.getBrokenBlock(true) == null) {
-                if (overlapsExistingBarrel(barrel)) {
-                    return false;
-                }
-                if (BarrelAsset.isBarrelAsset(BarrelAsset.SIGN, spigot.getType())) {
-                    if (!player.hasPermission("brewery.createbarrel.small")) {
-                        lang.sendEntry(player, "Perms_NoBarrelCreate");
-                        return false;
-                    }
-                } else {
-                    if (!player.hasPermission("brewery.createbarrel.big")) {
-                        lang.sendEntry(player, "Perms_NoBigBarrelCreate");
-                        return false;
-                    }
-                }
-                BarrelCreateEvent createEvent = new BarrelCreateEvent(barrel, player);
-                BreweryPlugin.getInstance().getServer().getPluginManager().callEvent(createEvent);
-                if (!createEvent.isCancelled()) {
-                    barrels.computeIfAbsent(sign.getWorld().getUID(), ignored -> new ArrayList<>()).addFirst(barrel);
-                    return true;
-                }
-            }
-        } else {
-            if (barrel.getSignoffset() == 0 && signoffset != 0) {
-                barrel.setSignoffset(signoffset);
-                return true;
-            }
+        if (!canOpenSize(player)) {
+            Logging.msg(player, isLarge() ? "&c你没有打开大酿酒桶的权限，无法创建。" : "&c你没有打开小酿酒桶的权限，无法创建。");
+            return false;
         }
-        return false;
+        return LandsBarrel.allow(player, spigot);
+    }
+
+    private boolean approveCreation(Player player) {
+        if (!canCreate(player)) return false;
+        BarrelCreateEvent event = new BarrelCreateEvent(this, player);
+        BreweryPlugin.getInstance().getServer().getPluginManager().callEvent(event);
+        if (event.isCancelled()) {
+            Logging.msg(player, "&c酿酒桶创建已被取消。");
+            return false;
+        }
+        // Listeners can revoke permissions or change the structure synchronously.
+        return canCreate(player) && inspectBody(small).valid() && !overlapsExistingBarrel(this);
+    }
+
+    private void register() {
+        barrels.computeIfAbsent(spigot.getWorld().getUID(), ignored -> new ArrayList<>()).addFirst(this);
+    }
+
+    public static boolean create(Block sign, Player player) {
+        Barrel barrel = newCandidate(sign);
+        if (barrel == null || !barrel.approveCreation(player)) return false;
+        barrel.register();
+        return true;
+    }
+
+    // BlockLocker asks about the wood during SignChangeEvent. Only advertise a barrel
+    // after approval, and keep its inventory out of the world registry until MONITOR.
+    private record PendingSign(SignChangeEvent event, Barrel barrel) {}
+    private static final Map<Block, PendingSign> pendingSigns = new ConcurrentHashMap<>();
+
+    public static void prepareSign(SignChangeEvent event) {
+        Block sign = event.getBlock();
+        Barrel barrel = newCandidate(sign);
+        if (barrel == null) return;
+        if (!barrel.approveCreation(event.getPlayer())
+            || pendingSigns.putIfAbsent(sign, new PendingSign(event, barrel)) != null) {
+            event.setCancelled(true);
+        }
+    }
+
+    public static boolean isPendingSign(Block sign, Block wood) {
+        PendingSign pending = pendingSigns.get(sign);
+        return pending != null && !pending.event.isCancelled() && pending.barrel.hasBlock(wood);
+    }
+
+    public static void validateSign(SignChangeEvent event, boolean matches) {
+        PendingSign pending = pendingSigns.get(event.getBlock());
+        if (pending == null || pending.event != event) return;
+        Barrel barrel = pending.barrel;
+        if (!matches || !event.getBlock().equals(barrel.getSignOfSpigot())
+            || !barrel.canCreate(event.getPlayer()) || !barrel.inspectBody(barrel.small).valid()
+            || overlapsExistingBarrel(barrel)) {
+            event.setCancelled(true);
+        }
+    }
+
+    public static boolean finishSign(SignChangeEvent event, boolean matches) {
+        Block sign = event.getBlock();
+        PendingSign pending = pendingSigns.get(sign);
+        if (pending == null || pending.event != event || !pendingSigns.remove(sign, pending)) return false;
+        if (event.isCancelled() || !matches) {
+            // A lock plugin can already have sent feedback before a later listener vetoed the edit.
+            Logging.msg(event.getPlayer(), "&c本次写牌未完成，酿酒桶未创建。请检查原牌和权限后重新提交。");
+            return false;
+        }
+        if (!pending.barrel.canCreate(event.getPlayer())) return false;
+        pending.barrel.register();
+        return true;
     }
 
     private static boolean overlapsExistingBarrel(Barrel candidate) {
@@ -457,6 +497,7 @@ public class Barrel extends BarrelBody implements InventoryHolder {
      */
     @Override
     public void remove(@Nullable Block broken, @Nullable Player breaker, boolean dropItems) {
+        if (!removed.compareAndSet(false, true)) return;
         BarrelRemoveEvent event = new BarrelRemoveEvent(this, dropItems);
         // Listened to by LWCBarrel (IntegrationListener)
         BreweryPlugin.getInstance().getServer().getPluginManager().callEvent(event);
@@ -520,13 +561,23 @@ public class Barrel extends BarrelBody implements InventoryHolder {
 
     @Override
     public boolean regenerateBounds() {
-        Logging.debugLog("Regenerating Barrel BoundingBox: " + (bounds == null ? "was null" : "volume=" + bounds.volume()));
-        Block broken = getBrokenBlock(true);
-        if (broken != null) {
-            this.remove(broken, null, true);
-            return false;
+        return checkStructure("regenerate");
+    }
+
+    private boolean checkStructure(String source) {
+        if (removed.get()) return false;
+        String before = config.isDebug() ? bounds.serialize() : null;
+        Inspection result = inspectBody(small);
+        if (before != null) {
+            Block broken = result.broken();
+            Logging.debugLog("BarrelCheck source=" + source + " id=" + id + " world=" + spigot.getWorld().getName()
+                + " tap=" + spigot.getX() + "," + spigot.getY() + "," + spigot.getZ() + " " + neighborTypes()
+                + "saved=" + before + " bounds=" + bounds.serialize() + " direction=" + result.direction()
+                + " reason=" + result.reason() + (broken == null ? (result.valid() ? " keep" : " defer")
+                : " remove=" + broken.getX() + "," + broken.getY() + "," + broken.getZ()));
         }
-        return true;
+        if (result.broken() != null) remove(result.broken(), null, true);
+        return result.valid();
     }
 
     /**
@@ -583,6 +634,10 @@ public class Barrel extends BarrelBody implements InventoryHolder {
     public static void registerBarrel(Barrel barrel) {
         barrels.computeIfAbsent(barrel.spigot.getWorld().getUID(), ignored -> new ArrayList<>())
             .add(barrel);
+        // Wait until the inventory, id and world registration are ready before scheduling a repair.
+        if (barrel.savedDirection() == null || barrel.small != (barrel.bounds.volume() == 8)) {
+            BreweryPlugin.getScheduler().runTask(barrel.spigot.getLocation(), barrel::regenerateBounds);
+        }
     }
 
     public static List<Barrel> getAllBarrels() {
@@ -593,51 +648,31 @@ public class Barrel extends BarrelBody implements InventoryHolder {
     }
 
     public static class BarrelCheck extends UniversalRunnable {
+        // One pass per update. An unavailable barrel stays unchecked for the next pass
+        // without blocking later barrels or being rescheduled every tick.
+        private final java.util.Iterator<Barrel> pending = getAllBarrels().stream()
+            .filter(barrel -> !barrel.checked).iterator();
+
         @Override
         public void run() {
-            barrels.keySet()
-                .forEach(worldUuid -> {
-                    // Folia doesn't fire 'WorldUnloadEvent' but Canvas does.
-                    if (MinecraftVersion.isFolia() && !MinecraftVersion.isCanvas() && Bukkit.getWorld(worldUuid) == null) {
-                        barrels.remove(worldUuid); // remove this world and assume that it was unloaded on Folia servers
-                        return;
+            while (pending.hasNext()) {
+                Barrel barrel = pending.next();
+                if (barrel.checked || barrel.removed.get()) continue;
+                Block tap = barrel.spigot;
+                UUID worldId = tap.getWorld().getUID();
+                if (MinecraftVersion.isFolia() && !MinecraftVersion.isCanvas() && Bukkit.getWorld(worldId) == null) {
+                    barrels.remove(worldId);
+                    continue;
+                }
+                if (!tap.getWorld().isChunkLoaded(tap.getX() >> 4, tap.getZ() >> 4)) continue;
+                BreweryPlugin.getScheduler().runTask(tap.getLocation(), () -> {
+                    if (!barrel.checked && barrels.containsKey(worldId)) {
+                        barrel.checked = barrel.checkStructure("periodic");
                     }
-
-                    int counter = checkCounters.computeIfAbsent(worldUuid, ignored -> -1);
-
-                    List<Barrel> worldBarrels = barrels.get(worldUuid);
-                    if (worldBarrels == null || worldBarrels.isEmpty()) {
-                        cancel();
-                        return;
-                    }
-
-                    counter = (counter + 1) % worldBarrels.size();
-                    while (counter < worldBarrels.size()) {
-                        Barrel barrel = worldBarrels.get(counter++);
-                        if (barrel.checked) {
-                            continue;
-                        }
-                        BreweryPlugin.getScheduler().runTask(barrel.getSpigot().getLocation(), () -> {
-                            Block broken = barrel.getBrokenBlock(false);
-                            if (broken != null) {
-                                Logging.debugLog("Barrel at "
-                                    + broken.getWorld().getName() + "/" + broken.getX() + "/" + broken.getY() + "/" + broken.getZ()
-                                    + " has been destroyed unexpectedly, contents will drop");
-                                // remove the barrel if it was destroyed
-                                barrel.remove(broken, null, true);
-                            } else {
-                                // Dont check this barrel again, its enough to check it once after every restart (and when randomly chosen)
-                                // as now this is only the backup if we dont register the barrel breaking,
-                                // for example when removing it with some world editor
-                                barrel.checked = true;
-                            }
-                        });
-                        return;
-                    }
-                    cancel();
                 });
+                return;
+            }
+            cancel();
         }
-
     }
-
 }

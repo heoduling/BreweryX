@@ -199,18 +199,15 @@ public class IntegrationListener implements Listener {
             }
         }
 
-        if (Hook.LANDS.isEnabled()) {
-            if (!LandsBarrel.checkAccess(event)) {
-                lang.sendEntry(event.getPlayer(), "Error_NoBarrelAccess");
-                event.setCancelled(true);
-                return;
-            }
+        if (!LandsBarrel.allow(event.getPlayer(), event.getSpigot())) {
+            event.setCancelled(true);
+            return;
         }
 
         if (BlockLockerHook.BLOCKLOCKER.isEnabled()) {
             try {
                 if (!BlockLockerBarrel.checkAccess(event)) {
-                    lang.sendEntry(event.getPlayer(), "Error_NoBarrelAccess");
+                    Logging.msg(event.getPlayer(), "&c这个酿酒桶有私人锁，请联系锁主授权。");
                     event.setCancelled(true);
                     return;
                 }

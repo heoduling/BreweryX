@@ -54,7 +54,7 @@ public class BDistiller {
 
     private static final MinecraftVersion VERSION = BreweryPlugin.getMCVersion();
 
-    private static final int DISTILLTIME = 400;
+    static final int DISTILLTIME = 400;
     private static final Map<Block, BDistiller> trackedDistillers = new ConcurrentHashMap<>();
 
     private MyScheduledTask task;
@@ -135,7 +135,9 @@ public class BDistiller {
         for (int slot = 0; slot < 3; slot++) {
             if (contents[slot] != null) {
                 item = inv.getItem(slot);
-                if (!Brew.isBrew(item)) {
+                if (contents[slot].isPersonal()) {
+                    contents[slot] = item == null ? null : Brew.get(item);
+                } else if (!Brew.isBrew(item)) {
                     contents[slot] = null;
                 }
             }
@@ -202,6 +204,7 @@ public class BDistiller {
     public static void showAlc(BrewerInventory inv, Brew[] contents) {
         for (int slot = 0; slot < 3; slot++) {
             if (contents[slot] != null) {
+                if (contents[slot].isPersonal()) continue;
                 // Show Alc in lore
                 ItemStack item = inv.getItem(slot);
                 PotionMeta meta = (PotionMeta) item.getItemMeta();

@@ -214,7 +214,8 @@ public class BPlayer {
 
         int brewAlc = drinkEvent.getAddedAlcohol();
         int quality = drinkEvent.getQuality();
-        List<PotionEffect> effects = getBrewEffects(brew.getEffects(), quality);
+        List<PotionEffect> effects = brew.isPersonal() && brew.isSealed() && meta instanceof org.bukkit.inventory.meta.PotionMeta potion
+            ? new ArrayList<>(potion.getCustomEffects()) : getBrewEffects(brew.getEffects(), quality);
 
         applyEffects(effects, player, PlayerEffectEvent.EffectType.DRINK);
         if (brewAlc < 0) {

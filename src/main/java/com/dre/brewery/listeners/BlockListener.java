@@ -26,11 +26,9 @@ import com.dre.brewery.configuration.ConfigManager;
 import com.dre.brewery.configuration.files.Config;
 import com.dre.brewery.configuration.files.Lang;
 import com.dre.brewery.integration.BlockLockerHook;
-import com.dre.brewery.integration.barrel.BlockLockerBarrel;
 import com.dre.brewery.utility.BUtil;
 import com.dre.brewery.utility.MinecraftVersion;
 import org.bukkit.block.Block;
-import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
@@ -42,20 +40,23 @@ public class BlockListener implements Listener {
     private final Config config = ConfigManager.getConfig(Config.class);
     private final Lang lang = ConfigManager.getConfig(Lang.class);
 
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    public void onSignChange(SignChangeEvent event) {
-        String[] lines = event.getLines();
+    private boolean isBarrelSign(SignChangeEvent event) {
+        return !config.isRequireKeywordOnSigns() || hasBarrelLine(event.getLines());
+    }
 
-        if (hasBarrelLine(lines) || !config.isRequireKeywordOnSigns()) {
-            Player player = event.getPlayer();
-            if (!player.hasPermission("brewery.createbarrel.small") && !player.hasPermission("brewery.createbarrel.big")) {
-                lang.sendEntry(player, "Perms_NoBarrelCreate");
-                return;
-            }
-            if (Barrel.create(event.getBlock(), player)) {
-                lang.sendEntry(player, "Player_BarrelCreated");
-            }
-        }
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void validateBarrelSign(SignChangeEvent event) {
+        if (BlockLockerHook.BLOCKLOCKER.isEnabled()) Barrel.validateSign(event, isBarrelSign(event));
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onSignChange(SignChangeEvent event) {
+        // Always release the pending sign, even when another plugin vetoed the edit.
+        boolean matches = !event.isCancelled() && isBarrelSign(event);
+        boolean created = BlockLockerHook.BLOCKLOCKER.isEnabled()
+            ? Barrel.finishSign(event, matches)
+            : matches && Barrel.create(event.getBlock(), event.getPlayer());
+        if (created) lang.sendEntry(event.getPlayer(), "Player_BarrelCreated");
     }
 
     public boolean hasBarrelLine(String[] lines) {
@@ -74,11 +75,8 @@ public class BlockListener implements Listener {
                 DistortChat.signWrite(event);
             }
         }
-        if (BlockLockerHook.BLOCKLOCKER.isEnabled()) {
-            String[] lines = event.getLines();
-            if (hasBarrelLine(lines) || !config.isRequireKeywordOnSigns()) {
-                BlockLockerBarrel.createdBarrelSign(event.getBlock());
-            }
+        if (!event.isCancelled() && BlockLockerHook.BLOCKLOCKER.isEnabled() && isBarrelSign(event)) {
+            Barrel.prepareSign(event);
         }
     }
 

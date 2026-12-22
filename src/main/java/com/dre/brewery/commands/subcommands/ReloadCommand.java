@@ -20,6 +20,7 @@
 
 package com.dre.brewery.commands.subcommands;
 
+import com.dre.brewery.recipe.NativeRecipeIndex;
 import com.dre.brewery.BCauldron;
 import com.dre.brewery.BSealer;
 import com.dre.brewery.Brew;
@@ -51,6 +52,8 @@ public class ReloadCommand implements SubCommand {
 
 
         try {
+            NativeRecipeIndex.INSTANCE.invalidate();
+            boolean configsReady = true;
             // Reload translation manager
             TranslationManager.newInstance(breweryPlugin.getDataFolder());
             TranslationManager.getInstance().updateTranslationFiles();
@@ -60,6 +63,7 @@ public class ReloadCommand implements SubCommand {
                 try {
                     file.reload();
                 } catch (Throwable e) {
+                    configsReady = false;
                     Logging.errorLog("Something went wrong trying to load " + file.getBindFile().getFileName() + "!", e);
                 }
             }
@@ -68,6 +72,7 @@ public class ReloadCommand implements SubCommand {
             ConfigManager.loadCauldronIngredients();
             // Reload Recipes
             ConfigManager.loadRecipes();
+            configsReady &= ConfigManager.recipesReady();
             // Reload Seed
             ConfigManager.loadSeed();
 
@@ -91,7 +96,8 @@ public class ReloadCommand implements SubCommand {
                 }
             }
 
-            if (!successful) {
+            if (configsReady) NativeRecipeIndex.INSTANCE.publish();
+            if (!successful || !configsReady) {
                 lang.sendEntry(sender, "Error_Recipeload");
             } else {
                 lang.sendEntry(sender, "CMD_Reload");

@@ -36,9 +36,14 @@ import org.bukkit.Location;
  * @param state                 The state
  */
 public record SerializableCauldron(String id, String serializedLocation, String serializedIngredients,
-                                   int state) implements SerializableThing {
+                                   int state, String personalBatch, String discovery) implements SerializableThing {
+    public SerializableCauldron(String id, String location, String ingredients, int state, String personalBatch) {
+        this(id, location, ingredients, state, personalBatch, null);
+    }
+
     public SerializableCauldron(BCauldron cauldron) {
-        this(cauldron.getId().toString(), DataManager.serializeLocation(cauldron.getBlock().getLocation()), cauldron.getIngredients().serializeIngredients(), cauldron.getState());
+        this(cauldron.getId().toString(), DataManager.serializeLocation(cauldron.getBlock().getLocation()),
+            cauldron.getIngredients().serializeIngredients(), cauldron.getState(), cauldron.serializePersonalBatch(), cauldron.serializeDiscovery());
     }
 
     public BCauldron toCauldron() {
@@ -46,7 +51,10 @@ public record SerializableCauldron(String id, String serializedLocation, String 
         if (loc == null) {
             return null;
         }
-        return new BCauldron(loc.getBlock(), BIngredients.deserializeIngredients(serializedIngredients), state, BUtil.uuidFromString(id));
+        var cauldron = new BCauldron(loc.getBlock(), BIngredients.deserializeIngredients(serializedIngredients), state, BUtil.uuidFromString(id));
+        cauldron.loadPersonalBatch(personalBatch);
+        cauldron.loadDiscovery(discovery);
+        return cauldron;
     }
 
     @Override

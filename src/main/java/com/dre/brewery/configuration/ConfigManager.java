@@ -131,10 +131,18 @@ public class ConfigManager {
 
     // Not really what I want to do, but I have to move these from BConfig right now
 
+    private static boolean recipesReady;
+
+    public static boolean recipesReady() {
+        return recipesReady;
+    }
+
     public static void loadRecipes() {
+        recipesReady = false;
         // loading recipes
         List<BRecipe> configRecipes = BRecipe.getConfigRecipes();
         configRecipes.clear();
+        BRecipe.setNumConfigRecipes(0);
 
         for (var recipeEntry : getConfig(RecipesFile.class).getRecipes().entrySet()) {
             BRecipe recipe = BRecipe.fromConfig(recipeEntry.getKey(), recipeEntry.getValue());
@@ -146,6 +154,7 @@ public class ConfigManager {
 
             BRecipe.setNumConfigRecipes(configRecipes.size());
         }
+        recipesReady = configRecipes.size() == getConfig(RecipesFile.class).getRecipes().size();
     }
 
 

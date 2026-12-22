@@ -264,7 +264,10 @@ public class FlatFileStorage extends DataManager {
         BIngredients ingredients = BIngredients.deserializeIngredients(dataFile.getString(path + ".ingredients"));
         int state = dataFile.getInt(path + ".state", 0);
 
-        return new BCauldron(loc.getBlock(), ingredients, state, id);
+        var cauldron = new BCauldron(loc.getBlock(), ingredients, state, id);
+        cauldron.loadPersonalBatch(dataFile.getString(path + ".personalBatch"));
+        cauldron.loadDiscovery(dataFile.getString(path + ".discovery"));
+        return cauldron;
     }
 
     @Override
@@ -301,6 +304,8 @@ public class FlatFileStorage extends DataManager {
         dataFile.set(path + ".block", serializeLocation(cauldron.getBlock().getLocation()));
         dataFile.set(path + ".ingredients", cauldron.getIngredients().serializeIngredients());
         dataFile.set(path + ".state", cauldron.getState());
+        dataFile.set(path + ".personalBatch", cauldron.serializePersonalBatch());
+        dataFile.set(path + ".discovery", cauldron.serializeDiscovery());
         save();
     }
 

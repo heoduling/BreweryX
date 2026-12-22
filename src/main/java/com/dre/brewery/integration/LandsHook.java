@@ -65,11 +65,18 @@ public class LandsHook extends Hook {
     }
 
     public boolean hasBarrelAccess(Player player, Location location) {
-        if (!this.isEnabled() || location.getWorld() == null) return true;
-        LandWorld lWorld = landsApi.getWorld(location.getWorld());
-        if (lWorld == null) return true;
-
-        return lWorld.hasRoleFlag(player.getUniqueId(), location, this.barrelAccessFlag);
+        return allowed(player, location, barrelAccessFlag);
     }
 
+    public boolean hasGeneralAccess(Player player, Location location) {
+        return allowed(player, location, landsApi.getFlagRegistry().getRole("interact_general"));
+    }
+
+    private boolean allowed(Player player, Location location, RoleFlag flag) {
+        if (!isEnabled() || location.getWorld() == null) return true;
+        LandWorld world = landsApi.getWorld(location.getWorld());
+        if (world == null || world.getArea(location) == null) return true;
+        // Use Lands' live player check, including the applicable subarea and its bypass rules.
+        return flag != null && world.hasRoleFlag(player, location, flag, null, false);
+    }
 }

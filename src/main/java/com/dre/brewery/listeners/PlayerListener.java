@@ -116,12 +116,15 @@ public class PlayerListener implements Listener {
         }
 
         Material heldItem = event.getItem() != null ? event.getItem().getType() : null;
-        if (player.isSneaking() && type != Material.BARREL && !BarrelAsset.isBarrelAsset(BarrelAsset.SIGN, heldItem)) {
+        boolean waterCauldron = MaterialUtil.isWaterCauldron(type);
+        boolean reservedIngredient = player.isSneaking() && waterCauldron
+            && BCauldron.isReservedPersonalIngredient(clickedBlock, player, event.getItem());
+        if (player.isSneaking() && !reservedIngredient && type != Material.BARREL && !BarrelAsset.isBarrelAsset(BarrelAsset.SIGN, heldItem)) {
             return;
         }
 
         // -- Interacting with a Cauldron --
-        if (MaterialUtil.isWaterCauldron(type) && !player.isSneaking()) {
+        if (waterCauldron && (!player.isSneaking() || reservedIngredient)) {
             // Handle the Cauldron Interact
             // The Event might get cancelled in here
             BCauldron.clickCauldron(event);
@@ -228,6 +231,10 @@ public class PlayerListener implements Listener {
         if (item.getType() == Material.POTION) {
             Brew brew = Brew.get(item);
             if (brew != null) {
+                if (brew.isPersonal() && !brew.isSealed()) {
+                    event.setCancelled(true);
+                    return;
+                }
                 if (!BPlayer.drink(brew, player, item.getItemMeta(), event)) {
                     event.setCancelled(true);
                     return;

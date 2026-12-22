@@ -363,7 +363,10 @@ public class BData {
                         BIngredients ingredients = loadCauldronIng(section, cauldron + ".ingredients");
                         int state = section.getInt(cauldron + ".state", 0);
 
-                        initCauldrons.put(worldBlock, new BCauldron(worldBlock, ingredients, state, UUID.randomUUID()));
+                        var loaded = new BCauldron(worldBlock, ingredients, state, UUID.randomUUID());
+                        loaded.loadPersonalBatch(section.getString(cauldron + ".personalBatch"));
+                        loaded.loadDiscovery(section.getString(cauldron + ".discovery"));
+                        initCauldrons.put(worldBlock, loaded);
                     } else {
                         Logging.errorLog("Incomplete Block-Data in data.yml: " + section.getCurrentPath() + "." + cauldron);
                     }

@@ -20,17 +20,16 @@
 
 package com.dre.brewery;
 
+import com.dre.brewery.recipe.NativeRecipeIndex;
 import com.dre.brewery.api.addons.AddonManager;
 import com.dre.brewery.commands.CommandManager;
 import com.dre.brewery.configuration.ConfigManager;
 import com.dre.brewery.configuration.configurer.TranslationManager;
 import com.dre.brewery.configuration.files.Config;
 import com.dre.brewery.configuration.files.Lang;
-import com.dre.brewery.integration.BlockLockerHook;
 import com.dre.brewery.integration.Hook;
 import com.dre.brewery.integration.LandsHook;
 import com.dre.brewery.integration.PlaceholderAPIHook;
-import com.dre.brewery.integration.barrel.BlockLockerBarrel;
 import com.dre.brewery.integration.bstats.BreweryStats;
 import com.dre.brewery.integration.bstats.BreweryXStats;
 import com.dre.brewery.integration.listeners.ChestShopListener;
@@ -259,6 +258,11 @@ public final class BreweryPlugin extends JavaPlugin {
             Logging.log("&aBreweryX performs best on Paper-based servers. Please consider switching to Paper for the best experience. &7https://papermc.io");
         }
         Logging.log("BreweryX enabled!");
+        NativeRecipeIndex.INSTANCE.publish();
+        getServer().getServicesManager().register(com.dre.brewery.api.NativeRecipes.class, NativeRecipeIndex.INSTANCE,
+            this, org.bukkit.plugin.ServicePriority.Normal);
+        getServer().getServicesManager().register(com.dre.brewery.api.PersonalBrewing.Engine.class, this::isEnabled,
+            this, org.bukkit.plugin.ServicePriority.Normal);
 
         ReleaseChecker releaseChecker = ReleaseChecker.getInstance();
         releaseChecker.checkForUpdate().thenAccept(updateAvailable -> {
@@ -268,12 +272,15 @@ public final class BreweryPlugin extends JavaPlugin {
 
     @Override
     public void onDisable() {
+        NativeRecipeIndex.INSTANCE.invalidate();
+        getServer().getServicesManager().unregisterAll(this);
         if (addonManager != null) addonManager.unloadAddons();
 
         // Disable listeners
         HandlerList.unregisterAll(this);
 
         BCauldron.stopAllFoliaParticleTasks();
+        BCauldron.clearInteractions();
 
         // Stop schedulers
         BDistiller.stopAllTrackedDistillers();
@@ -344,10 +351,8 @@ public final class BreweryPlugin extends JavaPlugin {
             Barrel.onUpdate();// runs every min to check and update ageing time
 
             if (getMCVersion().isOrLater(MinecraftVersion.V1_14)) MCBarrel.onUpdate();
-            if (BlockLockerHook.BLOCKLOCKER.isEnabled()) BlockLockerBarrel.clearBarrelSign();
 
             BPlayer.onUpdate();// updates players drunkenness
-
 
             //DataSave.autoSave();
             dataManager.tryAutoSave();

@@ -20,6 +20,16 @@
 
 package com.dre.brewery;
 
+import com.dre.brewery.recipe.NativeRecipeIndex;
+import com.dre.brewery.api.AutomaticBrewing;
+import com.dre.brewery.integration.Hook;
+import com.dre.brewery.integration.LandsHook;
+import com.dre.brewery.utility.Logging;
+import com.dre.brewery.api.NativeRecipes;
+import com.dre.brewery.api.PublicBrewing.Order;
+import com.dre.brewery.api.PersonalBrewing;
+import com.dre.brewery.api.PublicBrewing;
+import com.dre.brewery.api.PublicBrewing.Brewer;
 import com.dre.brewery.api.events.IngedientAddEvent;
 import com.dre.brewery.configuration.ConfigManager;
 import com.dre.brewery.configuration.files.Config;
@@ -34,6 +44,7 @@ import com.dre.brewery.utility.Tuple;
 import com.github.Anon8281.universalScheduler.scheduling.tasks.MyScheduledTask;
 import lombok.Getter;
 import lombok.Setter;
+import org.bukkit.Bukkit;
 import org.bukkit.Color;
 import org.bukkit.Effect;
 import org.bukkit.Location;
@@ -50,11 +61,11 @@ import org.bukkit.entity.Player;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.PlayerInventory;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -70,11 +81,15 @@ public class BCauldron {
     private static final Config config = ConfigManager.getConfig(Config.class);
     private static final Lang lang = ConfigManager.getConfig(Lang.class);
     public static final int PARTICLEPAUSE = 15;
-    private static final Set<UUID> plInteracted = new HashSet<>(); // Interact Event helper
+    private static final Set<UUID> plInteracted = ConcurrentHashMap.newKeySet();
     @Getter
     public static Map<Block, BCauldron> bcauldrons = new ConcurrentHashMap<>(); // All active cauldrons. Mapped to their block for fast retrieve
 
     private BIngredients ingredients = new BIngredients();
+    private volatile PersonalRecipe.Batch personalBatch;
+    @Getter(lombok.AccessLevel.NONE)
+    @Setter(lombok.AccessLevel.NONE)
+    private volatile Discovery discovery;
     private final Block block;
     private int state = 0;
     private boolean changed = false; // Not really needed anymore
@@ -125,6 +140,10 @@ public class BCauldron {
      * Will add a minute to the cooking time
      */
     public void increaseState() {
+        if (personalBatch != null) {
+            var recipe = personalBatch.link().find();
+            if (recipe == null || !personalBatch.complete(recipe) || state >= recipe.cookingMinutes()) return;
+        }
         state++;
         if (changed) {
             ingredients = ingredients.copy();
@@ -143,6 +162,8 @@ public class BCauldron {
 
         particleRecipe = null;
         particleColor = null;
+        // Direct additions without an attributable player cannot qualify for public discovery.
+        discovery = null;
         ingredients.add(ingredient, rItem);
         block.getWorld().playEffect(block.getLocation(), Effect.EXTINGUISH, 0);
         if (state > 0) {
@@ -163,49 +184,303 @@ public class BCauldron {
     }
 
     // get cauldron from block and add given ingredient
-    // Calls the IngredientAddEvent and may be cancelled or changed
-    public static boolean ingredientAdd(Block block, ItemStack ingredient, Player player) {
-        // if not empty
-        if (MaterialUtil.getFillLevel(block) != MaterialUtil.EMPTY) {
-
-            if (!BCauldronRecipe.acceptedMaterials.contains(ingredient.getType()) && !ingredient.hasItemMeta()) {
-                // Extremely fast way to check for most items
-                return false;
-            }
-            // If the Item is on the list, or customized, we have to do more checks
-            RecipeItem rItem = RecipeItem.getMatchingRecipeItem(ingredient, false);
-            if (rItem == null) {
-                return false;
-            }
-
-            BCauldron bcauldron = get(block);
-            if (bcauldron == null) {
-                bcauldron = new BCauldron(block);
-                BCauldron.bcauldrons.put(block, bcauldron);
-                bcauldron.startFoliaParticleTask();
-            }
-
-            IngedientAddEvent event = new IngedientAddEvent(player, block, bcauldron, ingredient.clone(), rItem);
-            BreweryPlugin.getInstance().getServer().getPluginManager().callEvent(event);
-            if (!event.isCancelled()) {
-                bcauldron.add(event.getIngredient(), event.getRecipeItem());
-                //P.p.debugLog("Cauldron add: t2 " + ((t2 - t1) / 1000) + " t3: " + ((t3 - t2) / 1000) + " t4: " + ((t4 - t3) / 1000) + " t5: " + ((t5 - t4) / 1000) + "µs");
-                return event.willTakeItem();
-            } else {
-                return false;
-            }
-        }
+    private static boolean allowInteraction(Block block, Player player) {
+        if (!Hook.LANDS.isEnabled() || LandsHook.LANDS.hasGeneralAccess(player, block.getLocation())) return true;
+        Logging.msg(player, "&c当前区域未允许你使用酿酒锅，请联系领主检查通用交互权限。");
         return false;
     }
 
-    // fills players bottle with cooked brew
+    // Calls the IngredientAddEvent and may be cancelled or changed
+    public static boolean ingredientAdd(Block block, ItemStack ingredient, Player player) {
+        if (ingredient == null || ingredient.isEmpty() || MaterialUtil.getFillLevel(block) == MaterialUtil.EMPTY) return false;
+        if (!allowInteraction(block, player)) return false;
+        BCauldron current = get(block);
+        var service = PersonalRecipe.provider();
+        if (current != null && current.personalBatch != null) {
+            return addPersonal(block, current, ingredient, player, service, current.personalBatch.link().find());
+        }
+        boolean empty = current == null || (current.discovery == null && current.ingredients.getIngredientList().isEmpty());
+        if (service != null && empty) {
+            var recipe = service.selected(player.getUniqueId()).orElse(null);
+            if (recipe != null) return addPersonal(block, current, ingredient, player, service, recipe);
+        }
+
+        RecipeItem nativeItem = BCauldronRecipe.acceptedMaterials.contains(ingredient.getType()) || ingredient.hasItemMeta()
+            ? RecipeItem.getMatchingRecipeItem(ingredient, false) : null;
+        var previous = current == null ? null : current.discovery;
+        boolean exclusive = nativeItem == null || (previous != null && previous.publicOnly);
+        var bridge = service instanceof PublicBrewing api ? api : null;
+        var trail = empty && bridge != null ? new Discovery(brewer(player)) : previous;
+        if (trail != null && !trail.brewer.id().equals(player.getUniqueId())) {
+            // Mixed ordinary pots remain ordinary. Never take over a public-only pot.
+            if (exclusive) return false;
+            trail = null;
+        }
+        if (exclusive && (bridge == null || trail == null || !trail.accepts(bridge, ingredient)
+            || !MaterialUtil.isCauldronHeatSource(block.getRelative(BlockFace.DOWN)))) return false;
+
+        var pot = current == null ? new BCauldron(block) : current;
+        var event = new IngedientAddEvent(player, block, pot, ingredient.clone(),
+            nativeItem != null ? nativeItem : RecipeItem.getMatchingRecipeItem(ingredient, true));
+        int before = trail == null ? 0 : pot.ingredients.getIngredientsCount();
+        Bukkit.getPluginManager().callEvent(event);
+        if (event.isCancelled() || ingredient.isEmpty() || event.getIngredient() == null || event.getIngredient().isEmpty()
+            || get(block) != current || pot.personalBatch != null || pot.discovery != previous
+            || !MaterialUtil.isWaterCauldron(block.getType()) || MaterialUtil.getFillLevel(block) == MaterialUtil.EMPTY) return false;
+        if (!allowInteraction(block, player)) return false;
+        if (trail != null && (!event.willTakeItem() || !ingredient.isSimilar(event.getIngredient())
+            || before != pot.ingredients.getIngredientsCount())) trail = null;
+
+        int start = exclusive ? 0 : Math.max(0, pot.state - 1);
+        var next = trail == null ? null : trail.add(ingredient, exclusive, start);
+        if (exclusive) {
+            if (next == null || PersonalRecipe.provider() != bridge || !next.accepts(bridge, next.counts())
+                || !MaterialUtil.isCauldronHeatSource(block.getRelative(BlockFace.DOWN))) return false;
+            pot.state = 0;
+            block.getWorld().playEffect(block.getLocation(), Effect.EXTINGUISH, 0);
+        } else {
+            pot.add(event.getIngredient(), event.getRecipeItem());
+        }
+        pot.discovery = next;
+        if (current == null) {
+            bcauldrons.put(block, pot);
+            pot.startFoliaParticleTask();
+        }
+        return event.willTakeItem();
+    }
+
+    private static Brewer brewer(Player player) {
+        return new Brewer(player.getUniqueId(), player.getName());
+    }
+
+    private static boolean addPersonal(Block block, @Nullable BCauldron current, ItemStack ingredient, Player player,
+                                       PersonalBrewing service, PersonalBrewing.Recipe recipe) {
+        if (recipe == null || service == null || !MaterialUtil.isCauldronHeatSource(block.getRelative(BlockFace.DOWN))) return false;
+        var previous = current == null ? null : current.personalBatch;
+        var batch = previous == null ? new PersonalRecipe.Batch(recipe, service instanceof PublicBrewing ? brewer(player) : null) : previous;
+        if (!batch.link().operator().equals(player.getUniqueId())) return false;
+        var updated = batch.add(recipe, ingredient);
+        if (updated == null) return false;
+
+        BCauldron cauldron = current == null ? new BCauldron(block) : current;
+        var event = new IngedientAddEvent(player, block, cauldron, ingredient.clone(),
+            RecipeItem.getMatchingRecipeItem(ingredient, true));
+        BreweryPlugin.getInstance().getServer().getPluginManager().callEvent(event);
+        if (event.isCancelled() || !event.willTakeItem() || ingredient.isEmpty() || !ingredient.isSimilar(event.getIngredient())
+            || get(block) != current || cauldron.personalBatch != previous
+            || !MaterialUtil.isWaterCauldron(block.getType()) || MaterialUtil.getFillLevel(block) == MaterialUtil.EMPTY
+            || !MaterialUtil.isCauldronHeatSource(block.getRelative(BlockFace.DOWN))
+            || PersonalRecipe.provider() != service || !allowInteraction(block, player)) return false;
+        if (previous == null) {
+            if (cauldron.discovery != null || !cauldron.ingredients.getIngredientList().isEmpty()) return false;
+            boolean claimed = service instanceof PublicBrewing bridge
+                ? bridge.claimSelected(batch.link().brewer(), batch.link().order())
+                : service.claimSelection(player.getUniqueId(), recipe.orderId());
+            if (!claimed) return false;
+        }
+        cauldron.personalBatch = updated;
+        cauldron.state = 0;
+        if (current == null) {
+            bcauldrons.put(block, cauldron);
+            cauldron.startFoliaParticleTask();
+        }
+        block.getWorld().playEffect(block.getLocation(), Effect.EXTINGUISH, 0);
+        return true;
+    }
+
+    public @Nullable String serializeDiscovery() {
+        var pending = discovery;
+        return pending == null || personalBatch != null ? null : pending.serialize();
+    }
+
+    public void loadDiscovery(@Nullable String data) {
+        discovery = data == null || personalBatch != null ? null : Discovery.parse(data);
+    }
+
+    public @Nullable UUID getFirstBrewerId() {
+        var batch = personalBatch;
+        var pending = discovery;
+        if (batch != null) return batch.link().operator();
+        return pending == null ? null : pending.brewer.id();
+    }
+
+    public @Nullable String serializePersonalBatch() {
+        var batch = personalBatch;
+        return batch == null ? null : batch.serialize();
+    }
+
+    public void loadPersonalBatch(@Nullable String data) {
+        personalBatch = data == null ? null : PersonalRecipe.Batch.parse(data);
+    }
+
+    private @Nullable ItemStack bottlePersonal(Player player) {
+        var batch = personalBatch;
+        if (!batch.link().operator().equals(player.getUniqueId())) return null;
+        var recipe = batch.link().find();
+        if (recipe == null || !batch.complete(recipe) || state < recipe.cookingMinutes()) return null;
+        var bottle = Brew.bottlePersonal(batch.link(), recipe, player);
+        return bottle != null && recipe.equals(batch.link().find()) ? bottle : null;
+    }
+
+    // FILL listeners can change the held slot or replace the live stack behind the event.
+    private record BottleSource(EquipmentSlot hand, int slot, ItemStack original) {
+        boolean valid(PlayerInventory inventory) {
+            if (inventory.getHeldItemSlot() != slot) return false;
+            var current = hand == EquipmentSlot.OFF_HAND ? inventory.getItemInOffHand() : inventory.getItem(slot);
+            return original.equals(current) && (original.getAmount() == 1 || inventory.firstEmpty() >= 0);
+        }
+
+        // Called on the interaction owner immediately after validation, before any world updates.
+        void exchange(PlayerInventory inventory, ItemStack potion) {
+            int empty = inventory.firstEmpty();
+            ItemStack remainder = empty < 0 ? potion : original.getAmount() == 1 ? null : original.asQuantity(original.getAmount() - 1);
+            if (hand == EquipmentSlot.OFF_HAND) inventory.setItemInOffHand(remainder);
+            else inventory.setItem(slot, remainder);
+            if (empty >= 0) inventory.setItem(empty, potion);
+        }
+    }
+
+    private record Draw(ItemStack potion, @Nullable PersonalRecipe.Batch binding, int minutes, boolean selected) {
+        Draw(ItemStack potion) {
+            this(potion, null, 0, false);
+        }
+    }
+
+    // Only a successful first draw fixes an automatic order. Prefixes never claim a selection.
+    private @Nullable Draw firstBottle(Player player, Discovery pending) {
+        var service = PersonalRecipe.provider();
+        if (!(service instanceof PublicBrewing bridge)) {
+            return pending.publicOnly ? null : new Draw(ingredients.cook(state, player));
+        }
+        if (bridge instanceof AutomaticBrewing auto) return automaticBottle(player, pending, auto);
+        var index = bridge.publicRecipes();
+        var counts = pending.counts();
+        var order = index.unique(counts).orElse(null);
+        if (order == null || (!pending.publicOnly && ingredients.hasNativeRoute(state))) {
+            return pending.publicOnly ? null : new Draw(ingredients.cook(state, player));
+        }
+        if (!pending.brewer.id().equals(player.getUniqueId())) return null;
+        int minutes = state - pending.start;
+        var link = new PersonalRecipe.Link(order.author(), order.orderId(), pending.brewer);
+        if (!bridge.canBindPublic(pending.brewer, order, minutes)) return null;
+        var recipe = link.find();
+        if (recipe == null || minutes < recipe.cookingMinutes()
+            || !PublicBrewing.Index.counts(recipe.ingredients()).equals(counts)) return null;
+        int water = MaterialUtil.getFillLevel(block);
+        var bottle = Brew.bottlePersonal(link, recipe, player);
+        if (bottle == null || discovery != pending || personalBatch != null || get(block) != this
+            || state - pending.start != minutes || !MaterialUtil.isWaterCauldron(block.getType())
+            || water == MaterialUtil.EMPTY || MaterialUtil.getFillLevel(block) != water
+            || PersonalRecipe.provider() != bridge || bridge.publicRecipes() != index
+            || !bridge.canBindPublic(pending.brewer, order, minutes)) return null;
+        var binding = new PersonalRecipe.Batch(link, recipe.ingredients().stream().map(ItemStack::getAmount).toList());
+        return new Draw(bottle, binding, recipe.cookingMinutes(), false);
+    }
+
+    private record Choice(AutomaticBrewing.Tier tier, Order order, boolean selected) {
+        static final Choice NORMAL = new Choice(null, null, false);
+    }
+
+    // A null choice blocks the draw. Only NORMAL may invoke the original quality/failure path.
+    private @Nullable Choice choose(Player player, Discovery pending, AutomaticBrewing service,
+                                    Map<ItemStack, Integer> counts, boolean notify) {
+        var access = service.access(pending.brewer.id()).orElse(null);
+        if (access == null) return null;
+        var match = access.match(counts).orElse(null);
+        if (match == null) return pending.publicOnly ? null : Choice.NORMAL;
+        var nativeResult = NativeRecipeIndex.INSTANCE.checkCounts(counts);
+        if (nativeResult == NativeRecipes.Result.UNAVAILABLE) return null;
+        if (nativeResult == NativeRecipes.Result.MATCH) {
+            if (notify && access.published().hasExact(counts)) {
+                NativeRecipeIndex.INSTANCE.reportConflict(access.published().unique(counts));
+            }
+            return pending.publicOnly ? null : Choice.NORMAL;
+        }
+        if (!pending.brewer.id().equals(player.getUniqueId())) return null;
+        if (match.order().isPresent()) return new Choice(match.tier(), match.order().get(), false);
+
+        var selected = service.selected(pending.brewer.id()).orElse(null);
+        if (selected != null) {
+            var order = new Order(selected.owner(), selected.orderId());
+            if (access.index(match.tier()).contains(order, counts)
+                && PublicBrewing.Index.counts(selected.ingredients()).equals(counts)) {
+                return new Choice(match.tier(), order, true);
+            }
+        }
+        if (notify) pending.prompt(player);
+        return null;
+    }
+
+    private @Nullable Draw automaticBottle(Player player, Discovery pending, AutomaticBrewing service) {
+        var counts = pending.counts();
+        long version = NativeRecipeIndex.INSTANCE.revision();
+        int minutes = state - pending.start;
+        var choice = choose(player, pending, service, counts, true);
+        if (choice == null) return null;
+        Draw draw;
+        PersonalBrewing.Recipe recipe = null;
+        if (choice == Choice.NORMAL) {
+            draw = new Draw(ingredients.cook(state, player));
+        } else {
+            var order = choice.order();
+            var link = new PersonalRecipe.Link(order.author(), order.orderId(), pending.brewer);
+            recipe = link.find();
+            if (recipe == null || minutes < recipe.cookingMinutes()
+                || !PublicBrewing.Index.counts(recipe.ingredients()).equals(counts)) return null;
+            var bottle = Brew.bottlePersonal(link, recipe, player);
+            var binding = new PersonalRecipe.Batch(link, recipe.ingredients().stream().map(ItemStack::getAmount).toList());
+            draw = new Draw(bottle, binding, recipe.cookingMinutes(), choice.selected());
+        }
+        // FILL may have revoked access, switched providers, reloaded recipes or changed the pot.
+        if (draw.potion() == null || discovery != pending || personalBatch != null || state - pending.start != minutes
+            || service != PersonalRecipe.provider() || version != NativeRecipeIndex.INSTANCE.revision()
+            || !choice.equals(choose(player, pending, service, counts, false))
+            || (recipe != null && !recipe.equals(draw.binding().link().find()))) return null;
+        return draw;
+    }
+
+    // Programmatic callers supply their own bottles. Only interactions spend an inventory item.
     public boolean fill(Player player, Block block) {
+        return fill(player, block, null);
+    }
+
+    private boolean fill(Player player, Block block, @Nullable BottleSource source) {
         if (!player.hasPermission("brewery.cauldron.fill")) {
             lang.sendEntry(player, "Perms_NoCauldronFill");
             return true;
         }
-        ItemStack potion = ingredients.cook(state, player);
-        if (potion == null) return false;
+        if (!this.block.equals(block) || !allowInteraction(block, player)) return false;
+        if (source != null && !source.valid(player.getInventory())) return false;
+        var batch = personalBatch;
+        var pending = discovery;
+        var provider = batch != null || pending != null ? PersonalRecipe.provider() : null;
+        int before = state;
+        var water = block.getBlockData();
+        if (!(water instanceof Levelled level) || level.getLevel() <= 0) return false;
+        Draw draw;
+        if (batch != null) {
+            draw = new Draw(bottlePersonal(player));
+        } else if (pending != null) {
+            draw = firstBottle(player, pending);
+        } else {
+            draw = new Draw(ingredients.cook(state, player));
+        }
+        if (draw == null || draw.potion() == null) return false;
+        if ((source != null || batch != null || pending != null) && (get(block) != this || !this.block.equals(block)
+            || personalBatch != batch || discovery != pending || !MaterialUtil.isWaterCauldron(block.getType())
+            || !water.equals(block.getBlockData()))) return false;
+        if ((batch != null || pending != null) && (provider != PersonalRecipe.provider() || before != state)) return false;
+        if (!player.hasPermission("brewery.cauldron.fill") || !allowInteraction(block, player)
+            || (source != null && (!player.isOnline() || !source.valid(player.getInventory())))) return false;
+        // The selection is spent only after all event, inventory, pot and eligibility checks.
+        if (draw.selected() && (!(provider instanceof AutomaticBrewing auto)
+            || !auto.claimSelected(pending.brewer, draw.binding().link().order()))) return false;
+        if (source != null) source.exchange(player.getInventory(), draw.potion());
+        if (draw.binding() != null) {
+            personalBatch = draw.binding();
+            state = draw.minutes();
+        }
+        discovery = null;
 
         if (VERSION.isOrLater(MinecraftVersion.V1_13)) {
             BlockData data = block.getBlockData();
@@ -260,12 +535,15 @@ public class BCauldron {
         if (VERSION.isOrLater(MinecraftVersion.V1_9)) {
             block.getWorld().playSound(block.getLocation(), Sound.ITEM_BOTTLE_FILL, 1f, 1f);
         }
-        // Bukkit Bug, inventory not updating while in event so this
-        // will delay the give
-        // but could also just use deprecated updateInventory()
-        giveItem(player, potion);
-        // player.getInventory().addItem(potion);
-        // player.getInventory().updateInventory();
+        if (source == null) {
+            if (personalBatch == null) {
+                giveItem(player, draw.potion());
+            } else {
+                for (var remainder : player.getInventory().addItem(draw.potion()).values()) {
+                    player.getWorld().dropItemNaturally(player.getLocation(), remainder);
+                }
+            }
+        }
         return true;
     }
 
@@ -474,6 +752,17 @@ public class BCauldron {
         }
     }
 
+    static void clearInteractions() {
+        plInteracted.clear();
+    }
+
+    private static void markInteraction(Player player) {
+        UUID id = player.getUniqueId();
+        if (!plInteracted.add(id)) return;
+        Runnable clear = () -> plInteracted.remove(id);
+        if (player.getScheduler().run(BreweryPlugin.getInstance(), task -> clear.run(), clear) == null) clear.run();
+    }
+
     public static void clickCauldron(PlayerInteractEvent event) {
         Material materialInHand = event.getMaterial();
         ItemStack item = event.getItem();
@@ -481,37 +770,37 @@ public class BCauldron {
         Block clickedBlock = event.getClickedBlock();
         assert clickedBlock != null;
 
-        if (materialInHand == Material.AIR || materialInHand == Material.BUCKET) {
+        // The second hand can carry another valid ingredient (or a bottle). Never process it twice.
+        if (event.getHand() == EquipmentSlot.OFF_HAND && plInteracted.remove(player.getUniqueId())) {
+            event.setCancelled(true);
+            return;
+        }
+        boolean reservedIngredient = player.isSneaking();
+        if (!reservedIngredient && (materialInHand == Material.AIR || materialInHand == Material.BUCKET)) {
             return;
 
-        } else if (materialInHand == MaterialUtil.CLOCK) {
+        } else if (!reservedIngredient && materialInHand == MaterialUtil.CLOCK) {
             printTime(player, clickedBlock);
             return;
 
             // fill a glass bottle with potion
-        } else if (materialInHand == Material.GLASS_BOTTLE) {
-            assert item != null;
-            if (player.getInventory().firstEmpty() != -1 || item.getAmount() == 1) {
-                BCauldron bcauldron = get(clickedBlock);
-                if (bcauldron != null) {
-                    if (bcauldron.fill(player, clickedBlock)) {
-                        event.setCancelled(true);
-                        if (player.hasPermission("brewery.cauldron.fill")) {
-                            if (item.getAmount() > 1) {
-                                item.setAmount(item.getAmount() - 1);
-                            } else {
-                                BUtil.setItemInHand(event, Material.AIR, false);
-                            }
-                        }
-                    }
-                }
-            } else {
+        } else if (!reservedIngredient && materialInHand == Material.GLASS_BOTTLE) {
+            BCauldron cauldron = get(clickedBlock);
+            if (cauldron != null) {
+                // Never fall through to vanilla water collection after a failed or cancelled draw.
+                event.setCancelled(true);
+                var hand = event.getHand();
+                if (item == null || (hand != EquipmentSlot.HAND && hand != EquipmentSlot.OFF_HAND)) return;
+                if (hand == EquipmentSlot.HAND) markInteraction(player);
+                var source = new BottleSource(hand, player.getInventory().getHeldItemSlot(), item.clone());
+                cauldron.fill(player, clickedBlock, source);
+            } else if (item != null && item.getAmount() > 1 && player.getInventory().firstEmpty() == -1) {
                 event.setCancelled(true);
             }
             return;
 
             // Ignore Water Buckets
-        } else if (materialInHand == Material.WATER_BUCKET) {
+        } else if (!reservedIngredient && materialInHand == Material.WATER_BUCKET) {
             if (VERSION.isOrEarlier(MinecraftVersion.V1_9)) {
                 // reset < 1.9 cauldron when refilling to prevent unlimited source of potions
                 // We catch >=1.9 cases in the Cauldron Listener
@@ -536,18 +825,13 @@ public class BCauldron {
             // If not, we handle the main hand in the event for the offhand
             if (VERSION.isOrLater(MinecraftVersion.V1_9)) {
                 if (event.getHand() == EquipmentSlot.HAND) {
-                    final UUID id = player.getUniqueId();
-                    plInteracted.add(id);
-                    BreweryPlugin.getScheduler().runTask(() -> plInteracted.remove(id));
+                    markInteraction(player);
                 } else if (event.getHand() == EquipmentSlot.OFF_HAND) {
-                    if (!plInteracted.remove(player.getUniqueId())) {
-                        item = player.getInventory().getItemInMainHand();
-                        if (item.getType() != Material.AIR) {
-                            materialInHand = item.getType();
-                            handSwap = true;
-                        } else {
-                            item = config.isUseOffhandForCauldron() ? event.getItem() : null;
-                        }
+                    item = player.getInventory().getItemInMainHand();
+                    if (item.getType() != Material.AIR) {
+                        handSwap = true;
+                    } else {
+                        item = config.isUseOffhandForCauldron() ? event.getItem() : null;
                     }
                 }
             }
@@ -579,6 +863,29 @@ public class BCauldron {
                 }
             }
         }
+    }
+
+    public static boolean isReservedPersonalIngredient(Block block, Player player, @Nullable ItemStack item) {
+        if (item == null || item.isEmpty()) return false;
+        Material type = item.getType();
+        if (type != Material.GLASS_BOTTLE && type != Material.CLOCK && type != Material.BUCKET
+            && type != Material.WATER_BUCKET) return false;
+        var current = get(block);
+        if (current != null && current.personalBatch != null) {
+            var batch = current.personalBatch;
+            var recipe = batch.link().find();
+            return recipe != null && batch.link().operator().equals(player.getUniqueId()) && batch.add(recipe, item) != null;
+        }
+        var service = PersonalRecipe.provider();
+        if (service == null) return false;
+        if (current != null && current.discovery != null) {
+            return service instanceof PublicBrewing bridge && current.discovery.brewer.id().equals(player.getUniqueId())
+                && current.discovery.accepts(bridge, item);
+        }
+        if (current != null && !current.ingredients.getIngredientList().isEmpty()) return false;
+        var recipe = service.selected(player.getUniqueId()).orElse(null);
+        if (recipe != null) return new PersonalRecipe.Batch(recipe, null).add(recipe, item) != null;
+        return service instanceof PublicBrewing bridge && new Discovery(brewer(player)).accepts(bridge, item);
     }
 
     /**
@@ -663,6 +970,8 @@ public class BCauldron {
                     config.set(prefix + ".state", cauldron.state);
                 }
                 config.set(prefix + ".ingredients", cauldron.ingredients.serializeIngredients());
+                config.set(prefix + ".personalBatch", cauldron.serializePersonalBatch());
+                config.set(prefix + ".discovery", cauldron.serializeDiscovery());
                 id++;
             }
         }

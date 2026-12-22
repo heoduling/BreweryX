@@ -153,6 +153,17 @@ public class BIngredients {
         ingredients.add(ingredient);
     }
 
+    // Test the native evaluations without cooking, firing events or discarding later distill/age routes.
+    boolean hasNativeRoute(int state) {
+        if (getCauldronRecipe() != null) return true;
+        var probe = new BIngredients(ingredients, state);
+        for (var recipe : BRecipe.getAllRecipes()) {
+            if (!probe.getIngredientQualityFull(recipe).isFatal()
+                && !probe.getCookingQualityFull(recipe, recipe.needsDistilling()).isFatal()) return true;
+        }
+        return false;
+    }
+
     /**
      * returns an Potion item with cooked ingredients
      */

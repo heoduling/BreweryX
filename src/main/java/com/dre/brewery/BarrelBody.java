@@ -26,9 +26,8 @@ import com.dre.brewery.utility.MinecraftVersion;
 import com.google.common.collect.ImmutableMap;
 import lombok.Getter;
 import lombok.Setter;
-import org.bukkit.Material;
+import org.bukkit.Bukkit;
 import org.bukkit.block.Block;
-import org.bukkit.block.data.BlockData;
 import org.bukkit.entity.Player;
 import org.bukkit.util.BlockVector;
 import org.jetbrains.annotations.Nullable;
@@ -95,33 +94,14 @@ public abstract class BarrelBody {
         .build();
 
     public BarrelBody(Block spigot, byte signoffset) {
-        this.spigot = spigot;
-        this.signoffset = signoffset;
-        this.bounds = new BoundingBox(0, 0, 0, 0, 0, 0);
-
-        if (MinecraftVersion.isFolia()) { // Issues#70
-            BreweryPlugin.getScheduler().runTask(spigot.getLocation(), () -> {
-                Block broken = getBrokenBlock(true);
-                if (broken != null) {
-                    this.remove(broken, null, true);
-                }
-            });
-        }
+        this(spigot, signoffset, null);
     }
 
-    /**
-     * Loading from file
-     */
-    public BarrelBody(Block spigot, byte signoffset, BoundingBox bounds) {
+    public BarrelBody(Block spigot, byte signoffset, @Nullable BoundingBox bounds) {
         this.spigot = spigot;
         this.signoffset = signoffset;
-        this.bounds = bounds;
-        if (this.bounds == null || this.bounds.isBad()) {
-            // Never load chunks on startup, therefore always scheduled
-            BreweryPlugin.getScheduler().runTask(spigot.getLocation(), this::regenerateBounds);
-        }
+        this.bounds = bounds == null ? new BoundingBox(0, 0, 0, 0, 0, 0) : bounds;
     }
-
 
     /**
      * If the Sign of a Large Barrel gets destroyed, set signOffset to 0
@@ -135,48 +115,16 @@ public abstract class BarrelBody {
      * direction of the barrel from the spigot
      */
     public static @Nullable BarrelFacing getDirection(Block spigot) {
-        BarrelFacing direction = null;// 1=x+ 2=x- 3=z+ 4=z-
-        Material type = spigot.getRelative(0, 0, 1).getType();
-        if (BarrelAsset.isBarrelAsset(BarrelAsset.PLANKS, type) || BarrelAsset.isBarrelAsset(BarrelAsset.STAIRS, type)) {
-            direction = BarrelFacing.SOUTH;
-        }
-        type = spigot.getRelative(0, 0, -1).getType();
-        if (BarrelAsset.isBarrelAsset(BarrelAsset.PLANKS, type) || BarrelAsset.isBarrelAsset(BarrelAsset.STAIRS, type)) {
-            if (direction == null) {
-                direction = BarrelFacing.NORTH;
-            } else {
-                return null;
-            }
-        }
-        type = spigot.getRelative(1, 0, 0).getType();
-        if (BarrelAsset.isBarrelAsset(BarrelAsset.PLANKS, type) || BarrelAsset.isBarrelAsset(BarrelAsset.STAIRS, type)) {
-            if (direction == null) {
-                direction = BarrelFacing.EAST;
-            } else {
-                return null;
-            }
-        }
-        type = spigot.getRelative(-1, 0, 0).getType();
-        if (BarrelAsset.isBarrelAsset(BarrelAsset.PLANKS, type) || BarrelAsset.isBarrelAsset(BarrelAsset.STAIRS, type)) {
-            if (direction == null) {
-                direction = BarrelFacing.WEST;
-            } else {
-                return null;
-            }
-        }
-        return direction;
+        if (!readable(spigot)) return null;
+        return inspect(spigot, BarrelAsset.isBarrelAsset(BarrelAsset.SIGN, spigot.getType()), null).direction();
     }
 
-    /**
-     * woodtype of the block the spigot is attached to
-     */
     public BarrelWoodType getWood() {
-        BarrelFacing direction = getDirection(spigot);
-        if (direction == null) {
-            return BarrelWoodType.ANY;
-        }
+        BarrelFacing direction = savedDirection();
+        if (direction == null) direction = getDirection(spigot);
+        if (direction == null) return BarrelWoodType.ANY;
         Block wood = spigot.getRelative(direction.getFace());
-        return BarrelWoodType.fromMaterial(wood.getType());
+        return readable(wood) ? BarrelWoodType.fromMaterial(wood.getType()) : BarrelWoodType.ANY;
     }
 
     /**
@@ -250,82 +198,123 @@ public abstract class BarrelBody {
      */
     public abstract boolean regenerateBounds();
 
-    /**
-     * returns null if Barrel is correctly placed; the block that is missing when not.
-     * <p>the barrel needs to be formed correctly
-     *
-     * @param force to also check even if chunk is not loaded
-     */
-    public Block getBrokenBlock(boolean force) {
-        if (force || BUtil.isChunkLoaded(spigot)) {
-            //spigot = getSpigotOfSign(spigot);
-            if (BarrelAsset.isBarrelAsset(BarrelAsset.SIGN, spigot.getType())) {
-                return checkSBarrel();
-            } else {
-                return checkLBarrel();
-            }
+    // A missing result is inconclusive, never evidence of a broken barrel.
+    protected record Inspection(@Nullable BarrelFacing direction, @Nullable Block broken, String reason) {
+        boolean valid() { return direction != null; }
+    }
+
+    private static boolean readable(Block block) {
+        return BUtil.isChunkLoaded(block)
+            && (!MinecraftVersion.isFolia() || Bukkit.isOwnedByCurrentRegion(block.getLocation()));
+    }
+
+    private static BoundingBox footprint(Block tap, BarrelFacing facing, boolean small) {
+        BarrelFacing side = facing.rotate90degrees();
+        int x = tap.getX(), y = tap.getY(), z = tap.getZ();
+        int left = small ? 0 : -1;
+        int length = small ? 2 : 4;
+        return new BoundingBox(x + facing.getDx() + left * side.getDx(), y,
+            z + facing.getDz() + left * side.getDz(),
+            x + length * facing.getDx() + side.getDx(), y + (small ? 1 : 2),
+            z + length * facing.getDz() + side.getDz());
+    }
+
+    // Volume alone does not establish orientation. Match both corners relative to this tap.
+    protected @Nullable BarrelFacing savedDirection() {
+        if (bounds.isBad()) return null;
+        boolean small = bounds.volume() == 8;
+        for (BarrelFacing facing : BarrelFacing.values()) {
+            BoundingBox expected = footprint(spigot, facing, small);
+            if (bounds.getMin().equals(expected.getMin()) && bounds.getMax().equals(expected.getMax())) return facing;
         }
         return null;
+    }
+
+    protected Inspection inspectBody(boolean small) {
+        BarrelFacing saved = savedDirection();
+        if (saved != null && small != (bounds.volume() == 8)) saved = null;
+        Inspection result = inspect(spigot, small, saved);
+        if (result.valid() && saved == null) {
+            BoundingBox box = footprint(spigot, result.direction(), small);
+            bounds.setMin(box.getMin());
+            bounds.setMax(box.getMax());
+        }
+        return result;
+    }
+
+    private static Inspection inspect(Block tap, boolean small, @Nullable BarrelFacing saved) {
+        if (!readable(tap)) return new Inspection(null, null, "tap-unavailable");
+        if (!BarrelAsset.isBarrelAsset(small ? BarrelAsset.SIGN : BarrelAsset.FENCE, tap.getType())) {
+            return new Inspection(null, tap, "missing-tap");
+        }
+        // A registered barrel cannot rotate just because another wall is nearby.
+        if (saved != null) return validate(tap, saved, small);
+        Inspection match = null;
+        boolean incomplete = false;
+        for (BarrelFacing facing : BarrelFacing.values()) {
+            Block first = tap.getRelative(facing.getFace());
+            if (!readable(first)) {
+                incomplete = true;
+                continue;
+            }
+            if (!BarrelAsset.isBarrelAsset(small ? BarrelAsset.STAIRS : BarrelAsset.PLANKS, first.getType())) continue;
+            Inspection candidate = validate(tap, facing, small);
+            if (candidate.valid()) {
+                if (match != null) return new Inspection(null, null, "multiple-complete-bodies");
+                match = candidate;
+            } else if (candidate.broken() == null) {
+                incomplete = true;
+            }
+        }
+        if (incomplete) return new Inspection(null, null, "candidate-unavailable");
+        return match == null ? new Inspection(null, null, "no-confirmed-direction") : match;
+    }
+
+    private static Inspection validate(Block tap, BarrelFacing direction, boolean small) {
+        // Both structures span at most two chunks per axis. Check all touched chunks
+        // before reading any part or declaring damage, without loading adjacent chunks.
+        BoundingBox box = footprint(tap, direction, small);
+        for (int cx = box.getMin().x() >> 4; cx <= (box.getMax().x() >> 4); cx++) {
+            for (int cz = box.getMin().z() >> 4; cz <= (box.getMax().z() >> 4); cz++) {
+                if (!readable(tap.getWorld().getBlockAt(cx << 4, tap.getY(), cz << 4))) {
+                    return new Inspection(null, null, "body-unavailable");
+                }
+            }
+        }
+        BarrelWoodType woodType = BarrelWoodType.fromMaterial(tap.getRelative(direction.getFace()).getType());
+        BarrelFacing side = direction.rotate90degrees();
+        var parts = small ? UNTRANSFORMED_SMALL_BARREL_PART_MAP : UNTRANSFORMED_LARGE_BARREL_PART_MAP;
+        for (Map.Entry<BlockVector, BarrelPart> entry : parts.entrySet()) {
+            BlockVector pos = entry.getKey();
+            Block block = tap.getRelative(direction.getDx() * pos.getBlockX() + side.getDx() * pos.getBlockZ(),
+                pos.getBlockY(), direction.getDz() * pos.getBlockX() + side.getDz() * pos.getBlockZ());
+            if (!entry.getValue().matches(woodType, block.getBlockData(), direction)) {
+                return new Inspection(null, block, "part-mismatch-" + direction);
+            }
+        }
+        return new Inspection(direction, null, "complete");
+    }
+
+    protected String neighborTypes() {
+        StringBuilder out = new StringBuilder();
+        for (BarrelFacing facing : BarrelFacing.values()) {
+            Block next = spigot.getRelative(facing.getFace());
+            out.append(facing).append('=').append(readable(next) ? next.getType() : "unavailable").append(' ');
+        }
+        return out.toString();
+    }
+
+    /** Only confirmed damage returns a block. Never force-load neighboring chunks. */
+    public Block getBrokenBlock(boolean force) {
+        if (!readable(spigot)) return null;
+        return inspectBody(BarrelAsset.isBarrelAsset(BarrelAsset.SIGN, spigot.getType())).broken();
     }
 
     public Block checkSBarrel() {
-        BarrelFacing direction = getDirection(spigot);// 1=x+ 2=x- 3=z+ 4=z-
-        if (direction == null) {
-            return spigot;
-        }
-        BarrelFacing orthogonal = direction.rotate90degrees();
-        int dx1 = direction.getDx();
-        int dx2 = orthogonal.getDx();
-        int dz1 = direction.getDz();
-        int dz2 = orthogonal.getDz();
-
-        Block brokenBlock = validateStructure(direction, dx1, dx2, dz1, dz2, UNTRANSFORMED_SMALL_BARREL_PART_MAP);
-        if (brokenBlock != null) {
-            return brokenBlock;
-        }
-
-        BlockVector spigotPos = spigot.getLocation().toVector().toBlockVector();
-        BlockVector minBarrel = (BlockVector) new BlockVector(dx1, 0, dz1).add(spigotPos);
-        BlockVector maxBarrel = (BlockVector) new BlockVector(2 * dx1 + dx2, 1, 2 * dz1 + dz2).add(spigotPos);
-        this.bounds.resize(minBarrel.getBlockX(), minBarrel.getBlockY(), minBarrel.getBlockZ(), maxBarrel.getBlockX(), maxBarrel.getBlockY(), maxBarrel.getBlockZ());
-        return null;
+        return inspectBody(true).broken();
     }
 
     public Block checkLBarrel() {
-        BarrelFacing direction = getDirection(spigot);
-        if (direction == null) {
-            return spigot;
-        }
-        BarrelFacing orthogonal = direction.rotate90degrees();
-        int dx1 = direction.getDx();
-        int dx2 = orthogonal.getDx();
-        int dz1 = direction.getDz();
-        int dz2 = orthogonal.getDz();
-
-        Block brokenBlock = validateStructure(direction, dx1, dx2, dz1, dz2, UNTRANSFORMED_LARGE_BARREL_PART_MAP);
-        if (brokenBlock != null) {
-            return brokenBlock;
-        }
-        BlockVector spigotPos = spigot.getLocation().toVector().toBlockVector();
-        BlockVector minBarrel = (BlockVector) new BlockVector(dx1 - dx2, 0, dz1 - dz2).add(spigotPos);
-        BlockVector maxBarrel = (BlockVector) new BlockVector(4 * dx1 + dx2, 2, 4 * dz1 + dz2).add(spigotPos);
-        this.bounds.resize(minBarrel.getBlockX(), minBarrel.getBlockY(), minBarrel.getBlockZ(), maxBarrel.getBlockX(), maxBarrel.getBlockY(), maxBarrel.getBlockZ());
-        return null;
-    }
-
-    @Nullable
-    private Block validateStructure(BarrelFacing direction, int dx1, int dx2, int dz1, int dz2, Map<BlockVector, BarrelPart> untransformedBarrelPartMap) {
-        BarrelWoodType woodType = getWood();
-        for (Map.Entry<BlockVector, BarrelPart> entry : untransformedBarrelPartMap.entrySet()) {
-            int relativeX = dx1 * entry.getKey().getBlockX() + dx2 * entry.getKey().getBlockZ();
-            int relativeZ = dz1 * entry.getKey().getBlockX() + dz2 * entry.getKey().getBlockZ();
-            int relativeY = entry.getKey().getBlockY();
-            Block block = spigot.getRelative(relativeX, relativeY, relativeZ);
-            BlockData blockData = block.getBlockData();
-            if (!entry.getValue().matches(woodType, blockData, direction)) {
-                return block;
-            }
-        }
-        return null;
+        return inspectBody(false).broken();
     }
 }

@@ -22,12 +22,33 @@ package com.dre.brewery.integration.barrel;
 
 import com.dre.brewery.api.events.barrel.BarrelAccessEvent;
 import com.dre.brewery.integration.LandsHook;
-import org.bukkit.Location;
+import com.dre.brewery.integration.Hook;
+import com.dre.brewery.utility.Logging;
+import org.bukkit.block.Block;
+import org.bukkit.entity.Player;
 
 public class LandsBarrel {
     public static boolean checkAccess(BarrelAccessEvent event) {
-        Location bLoc = event.getSpigot().getLocation();
+        return denial(event.getPlayer(), event.getSpigot()) == null;
+    }
 
-        return LandsHook.LANDS.hasBarrelAccess(event.getPlayer(), bLoc);
+    // One anchor for large barrels (fence) and small barrels (sign), regardless of the clicked part.
+    public static String denial(Player player, Block spigot) {
+        if (!Hook.LANDS.isEnabled()) return null;
+        var location = spigot.getLocation();
+        if (!LandsHook.LANDS.hasGeneralAccess(player, location)) {
+            return "&c当前区域未允许你进行通用交互，无法使用酿酒桶。";
+        }
+        if (!LandsHook.LANDS.hasBarrelAccess(player, location)) {
+            return "&c当前区域未允许你使用酿酒桶，请联系领主检查木桶权限。";
+        }
+        return null;
+    }
+
+    public static boolean allow(Player player, Block spigot) {
+        String reason = denial(player, spigot);
+        if (reason == null) return true;
+        Logging.msg(player, reason);
+        return false;
     }
 }

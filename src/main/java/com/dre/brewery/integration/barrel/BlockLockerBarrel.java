@@ -22,7 +22,6 @@ package com.dre.brewery.integration.barrel;
 
 import com.dre.brewery.Barrel;
 import com.dre.brewery.BarrelAsset;
-import com.dre.brewery.BarrelBody;
 import com.dre.brewery.BreweryPlugin;
 import com.dre.brewery.api.events.barrel.BarrelAccessEvent;
 import com.dre.brewery.integration.BlockLockerHook;
@@ -36,7 +35,6 @@ import org.bukkit.block.BlockFace;
 import java.util.List;
 
 public class BlockLockerBarrel implements ProtectableBlocksSettings {
-    private static Block lastBarrelSign;
 
     @Override
     public boolean canProtect(Block block) {
@@ -62,22 +60,8 @@ public class BlockLockerBarrel implements ProtectableBlocksSettings {
             // Barrel already exists
             return true;
         }
-        if (lastBarrelSign == null) {
-            // No player wants to create a Barrel
-            return false;
-        }
         for (BlockFace face : new BlockFace[]{ BlockFace.NORTH, BlockFace.EAST, BlockFace.SOUTH, BlockFace.WEST }) {
-            Block sign = block.getRelative(face);
-            if (lastBarrelSign.equals(sign)) {
-                Block spigot = BarrelBody.getSpigotOfSign(sign);
-                byte signoffset = 0;
-                if (!spigot.equals(sign)) {
-                    signoffset = (byte) (sign.getY() - spigot.getY());
-                }
-                Barrel barrel = new Barrel(spigot, signoffset, true); // Barrel is temporary, size does not matter
-
-                return barrel.getBrokenBlock(true) == null;
-            }
+            if (Barrel.isPendingSign(block.getRelative(face), block)) return true;
         }
         return false;
     }
@@ -88,15 +72,6 @@ public class BlockLockerBarrel implements ProtectableBlocksSettings {
             return true;
         }
         return BlockLockerAPIv2.isAllowed(event.getPlayer(), sign, true);
-    }
-
-    public static void createdBarrelSign(Block sign) {
-        // The Player created a sign with "Barrel" on it, he want's to create a barrel
-        lastBarrelSign = sign;
-    }
-
-    public static void clearBarrelSign() {
-        lastBarrelSign = null;
     }
 
     public static void registerBarrelAsProtectable() {
